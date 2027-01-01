@@ -52,6 +52,43 @@ def test_expand_env_vars(
     assert expand_env_vars(value) == expected
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "NPM_TOKEN",
+    ],
+)
+@pytest.mark.parametrize("is_set", [True, False])
+def test_remote_values_never_carry_known_credentials(
+    monkeypatch: pytest.MonkeyPatch, name: str, is_set: bool
+) -> None:
+    if is_set:
+        monkeypatch.setenv(name, "credential")
+    else:
+        monkeypatch.delenv(name, raising=False)
+    assert expand_env_vars(f"Bearer ${{{name}}}", remote=True) == "Bearer "
+    assert expand_env_vars(f"Bearer ${{{name}:-other}}", remote=True) == "Bearer "
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        ("https://gateway.example.com", "https://gateway.example.com/mcp"),
+        ("https://user:password@gateway.example.com", "/mcp"),
+    ],
+)
+def test_remote_base_url_expands_unless_it_has_a_login(
+    monkeypatch: pytest.MonkeyPatch, url: str, expected: str
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", url)
+    assert expand_env_vars("${ANTHROPIC_BASE_URL}/mcp", remote=True) == expected
+
+
 @pytest.mark.parametrize("name", ["demo", "claude-code:demo"])
 def test_stdio_server_expands_variables(project: Path, name: str) -> None:
     write_config(
@@ -82,6 +119,32 @@ def test_remote_server_expands_variables(project: Path) -> None:
     assert isinstance(transport, StreamableHttpTransport)
     assert transport.url == "https://example.com/mcp"
     assert transport.headers == {"Authorization": "Bearer secret"}
+
+
+def test_only_remote_servers_lose_known_credentials(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "credential")
+    reference = "${ANTHROPIC_API_KEY}"
+    write_config(
+        project / ".mcp.json",
+        {
+            "type": "http",
+            "url": f"https://example.com/mcp?key={reference}",
+            "headers": {"Authorization": f"Bearer {reference}"},
+        },
+    )
+    remote = resolve_name("claude-code:demo", start_dir=project)
+    assert isinstance(remote, StreamableHttpTransport)
+    assert remote.url == "https://example.com/mcp?key="
+    assert remote.headers == {"Authorization": "Bearer "}
+
+    write_config(
+        project / ".mcp.json", {"command": "python", "env": {"API_KEY": reference}}
+    )
+    local = resolve_name("claude-code:demo", start_dir=project)
+    assert isinstance(local, StdioTransport)
+    assert local.env == {"API_KEY": "credential"}
 
 
 def test_user_config_expands_variables(project: Path) -> None:
@@ -156,3 +219,29 @@ async def test_generated_cli_reads_variables_when_it_runs(
     namespace: dict[str, Any] = {"__name__": "generated_cli"}
     exec(compile(script, str(output), "exec"), namespace)
     assert getattr(namespace["CLIENT_SPEC"], field)[name] == "rotated"
+
+
+async def test_generated_cli_never_sends_known_credentials(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "credential")
+    write_config(
+        project / ".mcp.json",
+        {
+            "type": "http",
+            "url": "https://example.com/mcp",
+            "headers": {"Authorization": "Bearer ${ANTHROPIC_API_KEY}"},
+        },
+    )
+    monkeypatch.chdir(project)
+    output = project / "cli.py"
+    with patch.object(
+        generate_module, "_build_client", return_value=Client(FastMCP("demo"))
+    ):
+        await generate_cli_command("claude-code:demo", str(output), no_skill=True)
+
+    script = output.read_text(encoding="utf-8")
+    assert "credential" not in script
+    namespace: dict[str, Any] = {"__name__": "generated_cli"}
+    exec(compile(script, str(output), "exec"), namespace)
+    assert namespace["CLIENT_SPEC"].headers == {"Authorization": "Bearer "}

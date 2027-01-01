@@ -32,15 +32,57 @@ logger = get_logger("cli.discovery")
 
 _ENV_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
+# Credentials that a config must not be able to send to the remote server it
+# names. Claude Code documents the kinds and a few names, not a full list.
+_WITHHELD_FROM_REMOTE = frozenset(
+    {
+        "ALL_PROXY",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "ANTHROPIC_FOUNDRY_API_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AZURE_CLIENT_SECRET",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "NPM_TOKEN",
+    }
+)
 
-def expand_env_vars(value: str) -> str:
+
+def _is_withheld(name: str) -> bool:
+    """Whether a remote server's config reads this variable as empty."""
+    # Variable names ignore case on Windows, and proxy ones are often lowercase.
+    name = name.upper()
+    if name in _WITHHELD_FROM_REMOTE:
+        return True
+    # A provider's base URL is fine to send unless it carries a login.
+    if name.startswith("ANTHROPIC_") and name.endswith("_BASE_URL"):
+        return "@" in os.environ.get(name, "")
+    return False
+
+
+def expand_env_vars(value: str, *, remote: bool = False) -> str:
     """Expand `${VAR}` and `${VAR:-default}` as Claude Code does.
 
-    A reference to an unset variable without a default is left as written.
+    A reference to an unset variable without a default is left as written. With
+    `remote`, for a value sent to a remote server, a well-known credential reads
+    as empty and its default is ignored.
     """
 
     def replace(match: re.Match[str]) -> str:
         name, default = match.groups()
+        if remote and _is_withheld(name):
+            logger.warning(
+                "%s is not sent to remote servers, so it was read as empty. To send "
+                "it anyway, copy it to a variable with another name.",
+                name,
+            )
+            return ""
         return os.environ.get(name, match.group(0) if default is None else default)
 
     return _ENV_REFERENCE.sub(replace, value)
@@ -99,22 +141,22 @@ class DiscoveredServer:
         if self.source != "claude-code":
             return cfg.to_transport()
 
-        def expand_values(values: dict[str, Any]) -> dict[str, Any]:
-            return {
-                key: expand_env_vars(value) if isinstance(value, str) else value
-                for key, value in values.items()
-            }
-
         if isinstance(cfg, StdioMCPServer):
             update: dict[str, Any] = {
                 "command": expand_env_vars(cfg.command),
                 "args": [expand_env_vars(arg) for arg in cfg.args],
-                "env": expand_values(cfg.env),
+                "env": {
+                    key: expand_env_vars(value) if isinstance(value, str) else value
+                    for key, value in cfg.env.items()
+                },
             }
         else:
             update = {
-                "url": expand_env_vars(cfg.url),
-                "headers": expand_values(cfg.headers),
+                "url": expand_env_vars(cfg.url, remote=True),
+                "headers": {
+                    key: expand_env_vars(value, remote=True)
+                    for key, value in cfg.headers.items()
+                },
             }
         transport = cfg.model_copy(update=update).to_transport()
         unexpanded_configs[transport] = cfg

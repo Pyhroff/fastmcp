@@ -209,19 +209,23 @@ def _portable_transport(
 _EXPAND_IMPORT = "from fastmcp.cli.discovery import expand_env_vars"
 
 
-def _serialize_configured(value: Any, configured: Any) -> str:
+def _serialize_configured(value: Any, configured: Any, *, remote: bool) -> str:
     """Write `value`, or the environment variable reference it came from."""
     if isinstance(value, dict) and isinstance(configured, dict):
         items = (
-            f"{key!r}: {_serialize_configured(item, configured.get(key))}"
+            f"{key!r}: "
+            f"{_serialize_configured(item, configured.get(key), remote=remote)}"
             for key, item in value.items()
         )
         return f"{{{', '.join(items)}}}"
     if isinstance(value, list) and isinstance(configured, list):
-        pairs = zip(value, configured, strict=True)
-        return f"[{', '.join(_serialize_configured(*pair) for pair in pairs)}]"
+        elements = (
+            _serialize_configured(item, source, remote=remote)
+            for item, source in zip(value, configured, strict=True)
+        )
+        return f"[{', '.join(elements)}]"
     if isinstance(configured, str) and has_env_reference(configured):
-        return f"expand_env_vars({configured!r})"
+        return f"expand_env_vars({configured!r}{', remote=True' if remote else ''})"
     return repr(value)
 
 
@@ -245,7 +249,9 @@ def serialize_transport(
 
     def written(field: str) -> str:
         return _serialize_configured(
-            getattr(resolved, field), getattr(configured, field, None)
+            getattr(resolved, field),
+            getattr(configured, field, None),
+            remote=not isinstance(resolved, StdioTransport),
         )
 
     if isinstance(resolved, StdioTransport):
